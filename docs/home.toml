@@ -1,0 +1,68 @@
+tagline = "StoreKit 2 JWS and App Store Server Notifications V2 verifier for Go and Laravel for Go."
+lead = "Verify Apple StoreKit 2 transactions, renewal info, app transactions, and App Store Server Notifications V2 offline against the embedded Apple Root CA - G3 with Go's standard library and Laravel for Go 0.3 middleware."
+install = "go get github.com/bowerbird-si/laravel-go-app-store"
+
+[[feature]]
+title = "Standard-library core"
+text = "The root `appstore` package uses only the Go standard library (`crypto/ecdsa`, `crypto/x509`, `crypto/sha256`, `encoding/asn1`, `encoding/json`) with zero third-party dependencies and clean `GOARCH=386` builds."
+
+[[feature]]
+title = "Embedded Apple Root CA - G3"
+text = "Bundles Apple's public Root CA - G3 DER certificate (SHA-256 `63343abf…9179`), enforces 3-certificate `x5c` chains with Apple marker OIDs, uncompressed P-256 leaf keys, EKU, and inclusive UTC validity bounds."
+
+[[feature]]
+title = "Strict ES256 and JSON checks"
+text = "Authenticates fixed 64-byte IEEE P1363 ES256 signatures before decoding JSON, rejecting duplicate keys, case-folded names, `crit`/`b64` headers, and non-exclusive V2 notification containers."
+
+[[feature]]
+title = "Entitlement and tier helpers"
+text = "`StoreKitTransaction.EntitlementStatus` and `ProductTierMap` evaluate revocation precedence, expiry boundaries, and fallback tiers directly from verified payloads."
+
+[[feature]]
+title = "Laravel for Go 0.3 middleware"
+text = "`laravelappstore` installs `*Service` from `APP_STORE_*` config and provides bounded-body `VerifyNotification` middleware (`web.Middleware` and `net/http`) with raw body restoration."
+
+[[example]]
+title = "Verify StoreKit 2 JWS and map tiers"
+text = "Construct a verifier pinned to Apple Root CA - G3 and map verified product IDs to internal tiers."
+lang = "go"
+code = """
+verifier, err := appstore.NewVerifier(
+	appstore.EnvironmentProduction,
+	"com.example.app",
+	appstore.WithAppAppleID(123456789),
+)
+if err != nil {
+	return err
+}
+
+tx, err := verifier.VerifyTransaction(signedTransactionJWS)
+if err != nil {
+	return err
+}
+
+tiers := appstore.NewProductTierMap().WithDefaultTier("free")
+tiers.Insert("com.example.subscription.monthly", "subscriber")
+tier, _ := tiers.ResolveTransaction(tx, time.Now().UTC().UnixMilli())
+"""
+
+[[example]]
+title = "Protect a Laravel for Go webhook route"
+text = "Install `laravelappstore.New()` and guard your App Store Server Notifications V2 endpoint with `VerifyFromApp()`."
+lang = "go"
+code = """
+app, err := laravel.New(laravel.Options{
+	Packages: []laravel.Package{laravelappstore.New()},
+	Routes: laravel.Routes{
+		Bare: func(route *routing.Router, _ *config.Config) {
+			route.Post("/webhooks/app-store", func(r *web.Request) *web.Response {
+				note, ok := laravelappstore.VerifiedNotificationFrom(r)
+				if !ok {
+					return web.Abort(http.StatusUnauthorized)
+				}
+				return web.Text(note.Payload.NotificationUUID)
+			}).Middleware(laravelappstore.VerifyFromApp())
+		},
+	},
+})
+"""

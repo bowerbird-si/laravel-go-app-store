@@ -18,15 +18,32 @@ go get github.com/bowerbird-si/laravel-go-app-store
 package appstore_test
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 
-	"github.com/bowerbird-si/laravel-go-app-store"
+	appstore "github.com/bowerbird-si/laravel-go-app-store"
 )
 
 // The quick start: the README shows this example, and CI runs it.
 func Example() {
-	fmt.Println(appstore.Version != "")
-	// Output: true
+	verifier, err := appstore.NewVerifier(
+		appstore.EnvironmentProduction,
+		"com.example.app",
+		appstore.WithAppAppleID(123456789),
+	)
+	if err != nil {
+		panic(err)
+	}
+
+	tiers := appstore.NewProductTierMap().WithDefaultTier("free")
+	tiers.Insert("com.example.subscription.monthly", "subscriber")
+
+	sum := sha256.Sum256(appstore.AppleRootCAG3DER())
+	tier, _ := tiers.Resolve("com.example.subscription.monthly")
+	_, badErr := verifier.VerifyTransaction("malformed")
+	fmt.Println(hex.EncodeToString(sum[:]) == appstore.AppleRootCAG3SHA256, tier, badErr != nil)
+	// Output: true subscriber true
 }
 ```
 
@@ -34,7 +51,13 @@ The same code is in [`example_test.go`](example_test.go); CI compiles it, and ru
 
 ## Installation and configuration
 
-See the [guide](https://github.com/bowerbird-si/laravel-go-app-store/blob/main/docs/index.md).
+See the [guide](https://github.com/bowerbird-si/laravel-go-app-store/blob/main/docs/index.md):
+
+- [Getting started](https://github.com/bowerbird-si/laravel-go-app-store/blob/main/docs/getting-started.md) — install, configure `APP_STORE_*`, and register `laravelappstore.New()`
+- [Cookbook](https://github.com/bowerbird-si/laravel-go-app-store/blob/main/docs/cookbook.md) — verify transactions, mount webhook middleware, map tiers, and test with synthetic chains
+- [Differences from the Rust package](https://github.com/bowerbird-si/laravel-go-app-store/blob/main/docs/differences-from-rust.md) — comparison with `laravel-rust-app-store`
+- [Security](https://github.com/bowerbird-si/laravel-go-app-store/blob/main/docs/security.md) — trust anchor, `x5c` validation, body caps, and offline revocation limits
+- [Troubleshooting](https://github.com/bowerbird-si/laravel-go-app-store/blob/main/docs/troubleshooting.md) — error reference and HTTP status codes
 
 ## Compatibility
 
@@ -45,7 +68,7 @@ See the [guide](https://github.com/bowerbird-si/laravel-go-app-store/blob/main/d
 <!-- /kit:compatibility -->
 
 <!-- kit:counts -->
-26 tests · 4 fuzz targets (counted by `kit readme`)
+27 tests · 4 fuzz targets (counted by `kit readme`)
 <!-- /kit:counts -->
 
 <!-- kit:related -->
@@ -63,7 +86,7 @@ sure, open an issue first.
 
 ## Credits
 
-Built for Laravel for Go.
+Built for Laravel for Go. Bundles Apple's public Root CA - G3 certificate; see [NOTICE](NOTICE).
 
 ## Status and licence
 
