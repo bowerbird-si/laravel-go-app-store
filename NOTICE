@@ -1,0 +1,15 @@
+laravel-go-app-store
+Copyright (c) Bowerbird SI
+
+This package bundles Apple's public Root CA - G3 certificate for default
+App Store x5c certificate chain verification:
+
+  File: certs/AppleRootCA-G3.cer (583 bytes, DER)
+  Subject / Issuer: CN=Apple Root CA - G3, OU=Apple Certification Authority, O=Apple Inc., C=US
+  Validity: 2014-04-30 18:19:06 UTC to 2039-04-30 18:19:06 UTC
+  SHA-256: 63343abfb89a6a03ebb57e9b3f5fa7be7c4f5c756f3017b3a8c488c3653e9179
+  Source: https://www.apple.com/certificateauthority/AppleRootCA-G3.cer
+
+Apple, App Store, and StoreKit are trademarks of Apple Inc. This package is an
+independent community implementation and is not affiliated with or endorsed by
+Apple Inc. or Laravel.
