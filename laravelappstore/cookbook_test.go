@@ -2,6 +2,8 @@ package laravelappstore_test
 
 import (
 	"bytes"
+	"crypto/subtle"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -14,6 +16,36 @@ import (
 	appstore "github.com/bowerbird-si/laravel-go-app-store"
 	"github.com/bowerbird-si/laravel-go-app-store/laravelappstore"
 )
+
+var errAccountMismatch = errors.New("transaction does not belong to the authenticated customer")
+
+// resolveTierForCustomer mirrors Cookbook recipe 1: authenticate the JWS,
+// bind it to the authenticated customer via AppAccountToken (or a prior
+// server-side originalTransactionId association), then resolve the tier.
+func resolveTierForCustomer(
+	verifier *appstore.Verifier,
+	tiers *appstore.ProductTierMap,
+	signedJWS string,
+	customerToken string,
+	knownOwnedOriginalTxIDs map[string]bool,
+	nowSecs uint64,
+) (string, error) {
+	tx, err := verifier.VerifyTransactionAt(signedJWS, nowSecs)
+	if err != nil {
+		return "", err
+	}
+	bound := false
+	if tx.AppAccountToken != nil && customerToken != "" {
+		bound = subtle.ConstantTimeCompare([]byte(*tx.AppAccountToken), []byte(customerToken)) == 1
+	} else if knownOwnedOriginalTxIDs[tx.OriginalTransactionID] {
+		bound = true
+	}
+	if !bound {
+		return "", errAccountMismatch
+	}
+	tier, _ := tiers.ResolveTransaction(tx, int64(nowSecs)*1000)
+	return tier, nil
+}
 
 func TestCookbookRecipes(t *testing.T) {
 	t.Parallel()
@@ -29,25 +61,61 @@ func TestCookbookRecipes(t *testing.T) {
 		t.Fatalf("NewVerifier: %v", err)
 	}
 
-	// Recipe 1: verify a transaction and resolve a product tier.
-	txJWS := chain.signJSON(t, map[string]any{
+	tiers := appstore.NewProductTierMap().WithDefaultTier("free")
+	tiers.Insert("com.example.subscription.monthly", "pro")
+
+	const customerToken = "11111111-2222-4333-8444-555555555555"
+
+	// Recipe 1a: matching AppAccountToken grants the paid tier.
+	txBoundJWS := chain.signJSON(t, map[string]any{
 		"transactionId":         "tx-cookbook-1",
 		"originalTransactionId": "tx-cookbook-1",
 		"productId":             "com.example.subscription.monthly",
 		"bundleId":              testBundle,
 		"environment":           "Production",
 		"appAppleId":            testAppleID,
+		"appAccountToken":       customerToken,
 		"expiresDate":           (testNow + 3600) * 1000,
 	})
-	tx, err := verifier.VerifyTransactionAt(txJWS, uint64(testNow))
-	if err != nil {
-		t.Fatalf("VerifyTransactionAt: %v", err)
+	tier, err := resolveTierForCustomer(verifier, tiers, txBoundJWS, customerToken, nil, uint64(testNow))
+	if err != nil || tier != "pro" {
+		t.Fatalf("bound customer: got (%q, %v), want (pro, nil)", tier, err)
 	}
-	tiers := appstore.NewProductTierMap().WithDefaultTier("free")
-	tiers.Insert("com.example.subscription.monthly", "pro")
-	tier, ok := tiers.ResolveTransaction(tx, testNow*1000)
-	if !ok || tier != "pro" {
-		t.Fatalf("ResolveTransaction = (%q, %v), want (pro, true)", tier, ok)
+
+	// Recipe 1b: mismatched AppAccountToken is rejected even for a valid Apple transaction.
+	if _, err := resolveTierForCustomer(verifier, tiers, txBoundJWS, "99999999-8888-4777-8666-555555555555", nil, uint64(testNow)); !errors.Is(err, errAccountMismatch) {
+		t.Fatalf("mismatched customer token: got %v, want errAccountMismatch", err)
+	}
+
+	// Recipe 1c: missing AppAccountToken without an existing trusted binding is rejected.
+	txUnboundJWS := chain.signJSON(t, map[string]any{
+		"transactionId":         "tx-cookbook-2",
+		"originalTransactionId": "tx-cookbook-2",
+		"productId":             "com.example.subscription.monthly",
+		"bundleId":              testBundle,
+		"environment":           "Production",
+		"appAppleId":            testAppleID,
+		"expiresDate":           (testNow + 3600) * 1000,
+	})
+	if _, err := resolveTierForCustomer(verifier, tiers, txUnboundJWS, customerToken, nil, uint64(testNow)); !errors.Is(err, errAccountMismatch) {
+		t.Fatalf("missing account binding: got %v, want errAccountMismatch", err)
+	}
+
+	// Recipe 1d: superseded (isUpgraded == true) transaction with future expiry resolves to fallback, not old paid tier.
+	txSupersededJWS := chain.signJSON(t, map[string]any{
+		"transactionId":         "tx-cookbook-3",
+		"originalTransactionId": "tx-cookbook-3",
+		"productId":             "com.example.subscription.monthly",
+		"bundleId":              testBundle,
+		"environment":           "Production",
+		"appAppleId":            testAppleID,
+		"appAccountToken":       customerToken,
+		"expiresDate":           (testNow + 3600) * 1000,
+		"isUpgraded":            true,
+	})
+	tierSup, err := resolveTierForCustomer(verifier, tiers, txSupersededJWS, customerToken, nil, uint64(testNow))
+	if err != nil || tierSup != "free" {
+		t.Fatalf("superseded tx: got (%q, %v), want (free, nil)", tierSup, err)
 	}
 
 	// Recipe 2: explicit route verifier in Laravel for Go.

@@ -717,4 +717,94 @@ func TestPackageReadsEnvironmentVariables(t *testing.T) {
 			t.Fatalf("%s: expected boot error", name)
 		}
 	}
+
+	// Zero-value Service agrees on ConfigError() and Verifier().
+	var zeroSvc laravelappstore.Service
+	if !errors.Is(zeroSvc.ConfigError(), laravelappstore.ErrNotConfigured) {
+		t.Fatalf("zero Service.ConfigError = %v, want ErrNotConfigured", zeroSvc.ConfigError())
+	}
+	if _, err := zeroSvc.Verifier(); !errors.Is(err, laravelappstore.ErrNotConfigured) {
+		t.Fatalf("zero Service.Verifier = %v, want ErrNotConfigured", err)
+	}
+}
+
+func TestRouteLimitsAndJSONContentTypeAndCaseFoldedAliases(t *testing.T) {
+	t.Parallel()
+
+	chain := newSyntheticChain(t)
+	v, err := appstore.NewVerifier(
+		appstore.EnvironmentProduction,
+		testBundle,
+		appstore.WithAppAppleID(testAppleID),
+		appstore.WithRootCertificatesDER([][]byte{chain.root}),
+	)
+	if err != nil {
+		t.Fatalf("NewVerifier: %v", err)
+	}
+
+	var calls atomic.Int64
+	app, err := laravel.New(laravel.Options{
+		Config: testConfig(config.Testing),
+		Routes: laravel.Routes{
+			Bare: func(route *routing.Router, _ *config.Config) {
+				mw := laravelappstore.NewVerifyNotification(v).WithMaxBodyBytes(64 * 1024).WithClock(fixedClock)
+				route.Post("/webhooks/tight", func(r *web.Request) *web.Response {
+					calls.Add(1)
+					return web.NoContent()
+				}).Middleware(mw).Limits(web.Limits{Body: 64})
+				route.Post("/webhooks/json", func(r *web.Request) *web.Response {
+					calls.Add(1)
+					note, ok := laravelappstore.VerifiedNotificationFrom(r)
+					if !ok {
+						return web.Abort(http.StatusUnauthorized)
+					}
+					return web.Text(note.Payload.NotificationUUID)
+				}).Middleware(mw)
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("laravel.New: %v", err)
+	}
+	t.Cleanup(func() { _ = app.Close() })
+
+	validBody := chain.signedNotificationEnvelope(t, false)
+
+	// Route Limits.Body smaller than middleware MaxBodyBytes returns 413 with application/json.
+	reqTight := httptest.NewRequest(http.MethodPost, "/webhooks/tight", bytes.NewReader(validBody))
+	reqTight.Header.Set("Content-Type", "application/json")
+	recTight := httptest.NewRecorder()
+	app.ServeHTTP(recTight, reqTight)
+	if recTight.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("tight route Limits.Body: status=%d, want 413", recTight.Code)
+	}
+	if calls.Load() != 0 {
+		t.Fatal("handler ran despite route Limits.Body rejection")
+	}
+
+	// Case-folded alias alongside canonical signedPayload rejected with 400 in both field orders.
+	var envMap map[string]string
+	_ = json.Unmarshal(validBody, &envMap)
+	validJWS := envMap["signedPayload"]
+	for name, body := range map[string]string{
+		"canonical-first": `{"signedPayload":"` + validJWS + `","SIGNEDPAYLOAD":"x.y.z"}`,
+		"alias-first":     `{"SIGNEDPAYLOAD":"x.y.z","signedPayload":"` + validJWS + `"}`,
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/webhooks/json", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		app.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("%s: status=%d, want 400", name, rec.Code)
+		}
+	}
+
+	// Valid request with Content-Type: application/json succeeds.
+	reqOK := httptest.NewRequest(http.MethodPost, "/webhooks/json", bytes.NewReader(validBody))
+	reqOK.Header.Set("Content-Type", "application/json")
+	recOK := httptest.NewRecorder()
+	app.ServeHTTP(recOK, reqOK)
+	if recOK.Code != http.StatusOK || recOK.Body.String() != "uuid-webhook-1" {
+		t.Fatalf("valid JSON request: status=%d body=%q", recOK.Code, recOK.Body.String())
+	}
 }

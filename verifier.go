@@ -5,12 +5,14 @@ import (
 	"crypto/ecdsa"
 	"crypto/sha256"
 	"encoding/base64"
-	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"math/big"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -170,11 +172,19 @@ func (v Verifier) MarshalText() ([]byte, error) {
 
 // MarshalJSON implements [json.Marshaler].
 func (v Verifier) MarshalJSON() ([]byte, error) {
-	return json.Marshal(v.String())
+	return jsonv2.Marshal(v.String())
 }
 
 // VerifyTransaction verifies and decodes a StoreKit 2 transaction JWS at the
 // current host UTC time.
+//
+// It verifies the ES256 signature, x5c chain, `bundleId`, and `environment`.
+// Because Apple may omit `appAppleId` from StoreKit 2 transaction JWS payloads
+// even in Production, `appAppleId` is checked when present and not required to
+// appear on transactions. Callers granting customer entitlements from a
+// client-submitted transaction should also bind the transaction to the
+// authenticated account (for example via `AppAccountToken`) and check
+// [StoreKitTransaction.EntitlementStatus].
 func (v *Verifier) VerifyTransaction(jws string) (StoreKitTransaction, error) {
 	now, err := currentUnixSecs()
 	if err != nil {
@@ -184,7 +194,8 @@ func (v *Verifier) VerifyTransaction(jws string) (StoreKitTransaction, error) {
 }
 
 // VerifyTransactionAt verifies and decodes a StoreKit 2 transaction JWS at the
-// caller-supplied UTC Unix timestamp in seconds.
+// caller-supplied UTC Unix timestamp in seconds. See [Verifier.VerifyTransaction]
+// for the exact claims enforced.
 func (v *Verifier) VerifyTransactionAt(jws string, unixSecs uint64) (StoreKitTransaction, error) {
 	payload, err := v.authenticate(jws, unixSecs)
 	if err != nil {
@@ -210,6 +221,16 @@ func (v *Verifier) VerifyTransactionAt(jws string, unixSecs uint64) (StoreKitTra
 
 // VerifyRenewalInfo verifies and decodes StoreKit 2 subscription renewal
 // information at the current host UTC time.
+//
+// Apple's `JWSRenewalInfoDecodedPayload` carries `originalTransactionId` and
+// `environment` but does not carry `bundleId` or `appAppleId`, and its required
+// fields also appear on transaction JWS payloads. Standalone calls therefore
+// authenticate the Apple signature, x5c chain, and `environment` only. Supply
+// only JWS values obtained from trusted renewal provenance (such as the App
+// Store Server API renewal field or a verified notification) and match
+// `OriginalTransactionID` to a previously app-bound subscription before
+// updating state. Nested renewals returned by [Verifier.VerifyNotification]
+// inherit app identity from the signed outer notification container.
 func (v *Verifier) VerifyRenewalInfo(jws string) (RenewalInfo, error) {
 	now, err := currentUnixSecs()
 	if err != nil {
@@ -219,7 +240,8 @@ func (v *Verifier) VerifyRenewalInfo(jws string) (RenewalInfo, error) {
 }
 
 // VerifyRenewalInfoAt verifies and decodes StoreKit 2 subscription renewal
-// information at the caller-supplied UTC Unix timestamp in seconds.
+// information at the caller-supplied UTC Unix timestamp in seconds. See
+// [Verifier.VerifyRenewalInfo] for provenance and identity guarantees.
 func (v *Verifier) VerifyRenewalInfoAt(jws string, unixSecs uint64) (RenewalInfo, error) {
 	payload, err := v.authenticate(jws, unixSecs)
 	if err != nil {
@@ -245,6 +267,10 @@ func (v *Verifier) VerifyRenewalInfoAt(jws string, unixSecs uint64) (RenewalInfo
 
 // VerifyAppTransaction verifies and decodes a StoreKit 2 app transaction JWS
 // at the current host UTC time.
+//
+// It verifies the ES256 signature, x5c chain, `bundleId`, `receiptType`
+// (environment), and requires `appAppleId` to match when configured on the
+// verifier (mandatory for [EnvironmentProduction]).
 func (v *Verifier) VerifyAppTransaction(jws string) (AppTransaction, error) {
 	now, err := currentUnixSecs()
 	if err != nil {
@@ -254,7 +280,8 @@ func (v *Verifier) VerifyAppTransaction(jws string) (AppTransaction, error) {
 }
 
 // VerifyAppTransactionAt verifies and decodes a StoreKit 2 app transaction JWS
-// at the caller-supplied UTC Unix timestamp in seconds.
+// at the caller-supplied UTC Unix timestamp in seconds. See
+// [Verifier.VerifyAppTransaction] for the exact claims enforced.
 func (v *Verifier) VerifyAppTransactionAt(jws string, unixSecs uint64) (AppTransaction, error) {
 	payload, err := v.authenticate(jws, unixSecs)
 	if err != nil {
@@ -292,6 +319,13 @@ func (v *Verifier) VerifyAppTransactionAt(jws string, unixSecs uint64) (AppTrans
 
 // VerifyNotification verifies an App Store Server Notifications V2 JWS and all
 // nested signed payloads at the current host UTC time.
+//
+// It verifies the outer ES256 signature and x5c chain, enforces mutual
+// exclusivity across all five V2 notification containers, requires `bundleId`,
+// `environment`, and (when configured, mandatory for [EnvironmentProduction])
+// `appAppleId` on the container, and verifies any nested
+// `signedTransactionInfo`, `signedRenewalInfo`, and `signedAppTransactionInfo`
+// JWS payloads at the same timestamp.
 func (v *Verifier) VerifyNotification(jws string) (VerifiedNotification, error) {
 	now, err := currentUnixSecs()
 	if err != nil {
@@ -413,7 +447,7 @@ type appClaims struct {
 	appAppleID  *int64
 }
 
-func extractAppClaims(fields map[string]json.RawMessage) (appClaims, error) {
+func extractAppClaims(fields map[string]jsontext.Value) (appClaims, error) {
 	bundleID, err := optionalString(fields, "bundleId")
 	if err != nil {
 		return appClaims{}, ErrInvalidPayload
@@ -519,19 +553,19 @@ func (v *Verifier) authenticate(jws string, unixSecs uint64) ([]byte, error) {
 	}
 
 	x5cRaw, hasX5C := nonNullField(headerFields, "x5c")
-	if !hasX5C {
+	if !hasX5C || x5cRaw.Kind() != '[' {
 		return nil, ErrInvalidCertificateList
 	}
-	var x5cRawItems []json.RawMessage
-	if err := json.Unmarshal(x5cRaw, &x5cRawItems); err != nil || len(x5cRawItems) != 3 {
+	var x5cRawItems []jsontext.Value
+	if err := jsonv2.Unmarshal(x5cRaw, &x5cRawItems); err != nil || len(x5cRawItems) != 3 {
 		return nil, ErrInvalidCertificateList
 	}
 	var chain [3]string
 	for i, item := range x5cRawItems {
-		if bytes.Equal(bytes.TrimSpace(item), []byte("null")) {
+		if item.Kind() != '"' {
 			return nil, ErrInvalidCertificateList
 		}
-		if err := json.Unmarshal(item, &chain[i]); err != nil {
+		if err := jsonv2.Unmarshal(item, &chain[i]); err != nil {
 			return nil, ErrInvalidCertificateList
 		}
 	}
@@ -568,143 +602,145 @@ func currentUnixSecs() (uint64, error) {
 	return uint64(unix), nil
 }
 
-// parseStrictJSONObject decodes a JSON object with exact case-sensitive keys,
-// rejecting non-objects, duplicate keys, and trailing tokens.
-func parseStrictJSONObject(data []byte) (map[string]json.RawMessage, error) {
-	dec := json.NewDecoder(bytes.NewReader(data))
-	tok, err := dec.Token()
-	if err != nil {
+// parseStrictJSONObject decodes a JSON object according to RFC 7493 with exact
+// case-sensitive keys, rejecting non-objects, invalid UTF-8, unpaired UTF-16
+// surrogates, duplicate keys anywhere in the document (including ignored nested
+// objects), and trailing tokens.
+func parseStrictJSONObject(data []byte) (map[string]jsontext.Value, error) {
+	dec := jsontext.NewDecoder(bytes.NewReader(data))
+	tok, err := dec.ReadToken()
+	if err != nil || tok.Kind() != '{' {
 		return nil, ErrInvalidPayload
 	}
-	delim, ok := tok.(json.Delim)
-	if !ok || delim != '{' {
-		return nil, ErrInvalidPayload
-	}
-	fields := make(map[string]json.RawMessage)
-	for dec.More() {
-		keyTok, err := dec.Token()
+	fields := make(map[string]jsontext.Value)
+	for dec.PeekKind() != '}' {
+		keyTok, err := dec.ReadToken()
+		if err != nil || keyTok.Kind() != '"' {
+			return nil, ErrInvalidPayload
+		}
+		key := keyTok.String()
+		val, err := dec.ReadValue()
 		if err != nil {
 			return nil, ErrInvalidPayload
 		}
-		key, ok := keyTok.(string)
-		if !ok {
-			return nil, ErrInvalidPayload
-		}
-		if _, dup := fields[key]; dup {
-			return nil, ErrInvalidPayload
-		}
-		var raw json.RawMessage
-		if err := dec.Decode(&raw); err != nil {
-			return nil, ErrInvalidPayload
-		}
-		fields[key] = raw
+		fields[key] = val.Clone()
 	}
-	endTok, err := dec.Token()
-	if err != nil {
+	endTok, err := dec.ReadToken()
+	if err != nil || endTok.Kind() != '}' {
 		return nil, ErrInvalidPayload
 	}
-	if endDelim, ok := endTok.(json.Delim); !ok || endDelim != '}' {
-		return nil, ErrInvalidPayload
-	}
-	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+	if _, err := dec.ReadToken(); !errors.Is(err, io.EOF) {
 		return nil, ErrInvalidPayload
 	}
 	return fields, nil
 }
 
-func nonNullField(fields map[string]json.RawMessage, key string) (json.RawMessage, bool) {
+func nonNullField(fields map[string]jsontext.Value, key string) (jsontext.Value, bool) {
 	raw, ok := fields[key]
-	if !ok {
-		return nil, false
-	}
-	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+	if !ok || raw.Kind() == 'n' {
 		return nil, false
 	}
 	return raw, true
 }
 
-func requiredString(fields map[string]json.RawMessage, key string) (string, error) {
+func requiredString(fields map[string]jsontext.Value, key string) (string, error) {
 	raw, ok := nonNullField(fields, key)
-	if !ok {
+	if !ok || raw.Kind() != '"' {
 		return "", ErrInvalidPayload
 	}
 	var out string
-	if err := json.Unmarshal(raw, &out); err != nil {
+	if err := jsonv2.Unmarshal(raw, &out); err != nil {
 		return "", ErrInvalidPayload
 	}
 	return out, nil
 }
 
-func optionalString(fields map[string]json.RawMessage, key string) (*string, error) {
+func optionalString(fields map[string]jsontext.Value, key string) (*string, error) {
 	raw, ok := nonNullField(fields, key)
 	if !ok {
 		return nil, nil
+	}
+	if raw.Kind() != '"' {
+		return nil, ErrInvalidPayload
 	}
 	var out string
-	if err := json.Unmarshal(raw, &out); err != nil {
+	if err := jsonv2.Unmarshal(raw, &out); err != nil {
 		return nil, ErrInvalidPayload
 	}
 	return &out, nil
 }
 
-func optionalInt64(fields map[string]json.RawMessage, key string) (*int64, error) {
+func optionalInt64(fields map[string]jsontext.Value, key string) (*int64, error) {
 	raw, ok := nonNullField(fields, key)
 	if !ok {
 		return nil, nil
 	}
-	var out int64
-	if err := json.Unmarshal(raw, &out); err != nil {
+	if raw.Kind() != '0' {
+		return nil, ErrInvalidPayload
+	}
+	out, err := strconv.ParseInt(string(bytes.TrimSpace(raw)), 10, 64)
+	if err != nil {
 		return nil, ErrInvalidPayload
 	}
 	return &out, nil
 }
 
-func optionalInt32(fields map[string]json.RawMessage, key string) (*int32, error) {
+func optionalInt32(fields map[string]jsontext.Value, key string) (*int32, error) {
 	raw, ok := nonNullField(fields, key)
 	if !ok {
 		return nil, nil
 	}
-	var out int32
-	if err := json.Unmarshal(raw, &out); err != nil {
+	if raw.Kind() != '0' {
 		return nil, ErrInvalidPayload
 	}
+	v, err := strconv.ParseInt(string(bytes.TrimSpace(raw)), 10, 32)
+	if err != nil {
+		return nil, ErrInvalidPayload
+	}
+	out := int32(v)
 	return &out, nil
 }
 
-func optionalBool(fields map[string]json.RawMessage, key string) (*bool, error) {
+func optionalBool(fields map[string]jsontext.Value, key string) (*bool, error) {
 	raw, ok := nonNullField(fields, key)
 	if !ok {
 		return nil, nil
+	}
+	if raw.Kind() != 't' && raw.Kind() != 'f' {
+		return nil, ErrInvalidPayload
 	}
 	var out bool
-	if err := json.Unmarshal(raw, &out); err != nil {
+	if err := jsonv2.Unmarshal(raw, &out); err != nil {
 		return nil, ErrInvalidPayload
 	}
 	return &out, nil
 }
 
-func optionalStringSlice(fields map[string]json.RawMessage, key string) ([]string, error) {
+func optionalStringSlice(fields map[string]jsontext.Value, key string) ([]string, error) {
 	raw, ok := nonNullField(fields, key)
 	if !ok {
 		return nil, nil
 	}
-	var rawItems []json.RawMessage
-	if err := json.Unmarshal(raw, &rawItems); err != nil {
+	if raw.Kind() != '[' {
+		return nil, ErrInvalidPayload
+	}
+	var rawItems []jsontext.Value
+	if err := jsonv2.Unmarshal(raw, &rawItems); err != nil {
 		return nil, ErrInvalidPayload
 	}
 	out := make([]string, len(rawItems))
 	for i, item := range rawItems {
-		if bytes.Equal(bytes.TrimSpace(item), []byte("null")) {
+		if item.Kind() != '"' {
 			return nil, ErrInvalidPayload
 		}
-		if err := json.Unmarshal(item, &out[i]); err != nil {
+		if err := jsonv2.Unmarshal(item, &out[i]); err != nil {
 			return nil, ErrInvalidPayload
 		}
 	}
 	return out, nil
 }
 
-func requiredEnvironment(fields map[string]json.RawMessage, key string) (Environment, error) {
+func requiredEnvironment(fields map[string]jsontext.Value, key string) (Environment, error) {
 	s, err := requiredString(fields, key)
 	if err != nil {
 		return "", ErrInvalidPayload
@@ -716,7 +752,7 @@ func requiredEnvironment(fields map[string]json.RawMessage, key string) (Environ
 	return env, nil
 }
 
-func decodeStoreKitTransaction(fields map[string]json.RawMessage) (StoreKitTransaction, error) {
+func decodeStoreKitTransaction(fields map[string]jsontext.Value) (StoreKitTransaction, error) {
 	var tx StoreKitTransaction
 	var err error
 	if tx.TransactionID, err = requiredString(fields, "transactionId"); err != nil {
@@ -797,7 +833,7 @@ func decodeStoreKitTransaction(fields map[string]json.RawMessage) (StoreKitTrans
 	return tx, nil
 }
 
-func decodeRenewalInfo(fields map[string]json.RawMessage) (RenewalInfo, error) {
+func decodeRenewalInfo(fields map[string]jsontext.Value) (RenewalInfo, error) {
 	var r RenewalInfo
 	var err error
 	if r.OriginalTransactionID, err = requiredString(fields, "originalTransactionId"); err != nil {
@@ -854,7 +890,7 @@ func decodeRenewalInfo(fields map[string]json.RawMessage) (RenewalInfo, error) {
 	return r, nil
 }
 
-func decodeAppTransaction(fields map[string]json.RawMessage) (AppTransaction, error) {
+func decodeAppTransaction(fields map[string]jsontext.Value) (AppTransaction, error) {
 	var a AppTransaction
 	var err error
 	if a.BundleID, err = requiredString(fields, "bundleId"); err != nil {
@@ -899,7 +935,7 @@ func decodeAppTransaction(fields map[string]json.RawMessage) (AppTransaction, er
 	return a, nil
 }
 
-func decodeNotificationPayload(fields map[string]json.RawMessage) (ServerNotificationV2Payload, error) {
+func decodeNotificationPayload(fields map[string]jsontext.Value) (ServerNotificationV2Payload, error) {
 	var p ServerNotificationV2Payload
 	var err error
 	if p.NotificationType, err = requiredString(fields, "notificationType"); err != nil {

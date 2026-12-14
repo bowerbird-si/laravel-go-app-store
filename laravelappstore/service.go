@@ -57,12 +57,19 @@ func TryFrom(ctx context.Context) (svc *Service, ok bool) {
 }
 
 // ConfigError returns the deferred configuration error when the application
-// booted outside production without App Store verifier settings, or nil when ready.
+// booted outside production without App Store verifier settings, or
+// [ErrNotConfigured] on a nil or zero-value Service, or nil when ready.
 func (s *Service) ConfigError() error {
 	if s == nil {
 		return ErrNotConfigured
 	}
-	return s.err
+	if s.err != nil {
+		return s.err
+	}
+	if s.verifier == nil {
+		return ErrNotConfigured
+	}
+	return nil
 }
 
 // Verifier returns the shared [*appstore.Verifier], or an error if the service

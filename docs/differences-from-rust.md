@@ -15,10 +15,11 @@
 - **Pointer optional fields:** Optional JSON fields on `StoreKitTransaction`, `RenewalInfo`, `AppTransaction`, and `ServerNotificationV2Payload` use Go pointers (`*int64`, `*int32`, `*string`, `*bool`) and slices (`[]string`) instead of Rust `Option<T>`.
 - **`ProductTierMap` naming:** `NewProductTierMap`, `Insert`, `WithDefaultTier`, `Resolve`, and `ResolveTransaction` mirror Rust's `ProductTierMap` methods, returning `(string, bool)` instead of `Option<&str>`.
 
-## Strict JSON decoding in Go
+## Strict JSON decoding and entitlement handling
 
-- Go's standard `encoding/json` normally matches struct fields case-insensitively, keeps the last value on duplicate keys, and converts `null` elements inside `[]string` to `""`.
-- To match Rust `serde_json` semantics on the security boundary, `appstore` decodes JWS protected headers, notification envelopes, and all verified payloads with a strict exact-case object parser that rejects duplicate keys, trailing JSON tokens, non-object payloads, and `null` elements inside string arrays.
+- Go's standard `encoding/json` v1 normally matches struct fields case-insensitively, keeps the last value on duplicate keys, replaces invalid UTF-8 and unpaired UTF-16 surrogates with U+FFFD, and converts `null` elements inside `[]string` to `""`.
+- To enforce strict RFC 7493 semantics on the security boundary, `appstore` decodes JWS protected headers, notification envelopes, and all verified payloads with `encoding/json/jsontext` and `encoding/json/v2`, rejecting invalid UTF-8, unpaired surrogates, duplicate keys anywhere in the document (including ignored nested objects), case-folded `signedPayload` aliases in envelopes, trailing tokens, non-object payloads, and `null` elements inside string arrays.
+- **`EntitlementSuperseded` for `isUpgraded == true`:** `StoreKitTransaction.EntitlementStatus` and `ProductTierMap.ResolveTransaction` treat transactions with `isUpgraded == true` as `EntitlementSuperseded` (falling back to the default tier rather than returning `EntitlementActive` for the old product), whereas `laravel-rust-app-store` v0.1.0 checks only revocation and expiration.
 
 ## Laravel adapter (`laravelappstore` vs `laravel` feature)
 

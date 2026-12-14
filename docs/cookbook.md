@@ -2,9 +2,9 @@
 
 All recipes below are compile-checked and executed in [`laravelappstore/cookbook_test.go`](../laravelappstore/cookbook_test.go).
 
-## 1. Verify a client-submitted transaction and resolve an entitlement tier
+## 1. Verify a client-submitted transaction, bind the customer, and resolve a tier
 
-Map verified App Store product IDs to your application's internal tier names with `ProductTierMap`, and evaluate expiry and revocation at the current Unix millisecond timestamp:
+A genuine StoreKit 2 transaction signed for your app can belong to another Apple account. Before granting a tier from a client-submitted JWS, bind the verified transaction to the authenticated customer — compare `tx.AppAccountToken` against the server-side UUID stored for that account (or match `tx.OriginalTransactionID` to an existing server-side purchase-to-account binding) — then map the product ID with `ProductTierMap`:
 
 ```go
 tiers := appstore.NewProductTierMap().WithDefaultTier("free")
@@ -15,11 +15,14 @@ tx, err := verifier.VerifyTransaction(signedTransactionJWS)
 if err != nil {
 	return "", err
 }
+if tx.AppAccountToken == nil || subtle.ConstantTimeCompare([]byte(*tx.AppAccountToken), []byte(authenticatedCustomerToken)) != 1 {
+	return "", ErrAccountMismatch
+}
 
 tier, _ := tiers.ResolveTransaction(tx, time.Now().UTC().UnixMilli())
 ```
 
-`ResolveTransaction` returns the default tier (`"free"`, or `("", false)` if no default tier is set) whenever `tx.EntitlementStatus(nowMs)` is `appstore.EntitlementExpired` or `appstore.EntitlementRevoked`. Revocation always takes precedence over expiration.
+`ResolveTransaction` returns the default tier (`"free"`, or `("", false)` if no default tier is set) whenever `tx.EntitlementStatus(nowMs)` is `appstore.EntitlementExpired`, `appstore.EntitlementRevoked`, or `appstore.EntitlementSuperseded` (`isUpgraded == true`). Revocation takes precedence over upgrade supersession, which takes precedence over expiration; for upgraded subscriptions, resolve the replacement transaction to determine the customer's current tier.
 
 ## 2. Mount the Laravel for Go webhook middleware with an explicit verifier
 
@@ -33,7 +36,7 @@ route.Post("/webhooks/app-store/reader", handleNotification).
 On success, `VerifyNotification`:
 
 - attaches `*appstore.VerifiedNotification` to the request context (read it with `laravelappstore.VerifiedNotificationFrom(r)`)
-- restores `r.Body`, `r.ContentLength`, and `r.GetBody` with the exact verified JSON envelope bytes so downstream handlers can archive or inspect the raw request
+- restores `r.Body`, `r.ContentLength`, and `r.GetBody` with the original transport input bytes for archiving or debugging — business logic should always consume the authenticated notification from `VerifiedNotificationFrom(r)` rather than re-decoding `r.Body`
 
 On failure, the middleware responds before the handler runs:
 

@@ -151,7 +151,7 @@ func verifyChain(x5c [3]string, roots []pinnedRoot, unixSecs uint64) (*ecdsa.Pub
 		Roots:         matched.pool,
 		Intermediates: interPool,
 		CurrentTime:   verifyTime,
-		KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageAny},
+		KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageCodeSigning},
 	})
 	if err != nil {
 		return nil, ErrInvalidCertificateChain

@@ -68,7 +68,7 @@ See the [guide](https://github.com/bowerbird-si/laravel-go-app-store/blob/main/d
 <!-- /kit:compatibility -->
 
 <!-- kit:counts -->
-27 tests · 4 fuzz targets (counted by `kit readme`)
+29 tests · 5 fuzz targets (counted by `kit readme`)
 <!-- /kit:counts -->
 
 <!-- kit:related -->

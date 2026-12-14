@@ -73,7 +73,7 @@ func handleAppStoreNotification(r *web.Request) *web.Response {
 		return web.Abort(http.StatusUnauthorized)
 	}
 	// Deduplicate by note.Payload.NotificationUUID before updating state.
-	return web.NoContent()
+	return web.Text(note.Payload.NotificationUUID)
 }
 ```
 

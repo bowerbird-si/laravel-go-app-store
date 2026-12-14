@@ -1184,3 +1184,160 @@ func TestNilZeroVerifierFormattingAndStrictArrays(t *testing.T) {
 		t.Fatalf("root without KeyUsageCertSign: got %v, want ErrInvalidTrustAnchors", err)
 	}
 }
+
+func TestStrictJSONUnicodeDuplicatesAliasesSupersededAndCustomRootEKU(t *testing.T) {
+	t.Parallel()
+
+	// 1. Envelope case-folded aliases (both orders), malformed UTF-8, unpaired surrogates, nested duplicates.
+	for _, badEnv := range [][]byte{
+		[]byte(`{"signedPayload":"a.b.c","SIGNEDPAYLOAD":"x.y.z"}`),
+		[]byte(`{"SIGNEDPAYLOAD":"x.y.z","signedPayload":"a.b.c"}`),
+		[]byte(`{"signedPayload":"a.b.c","signedpayload":"x.y.z"}`),
+		[]byte(`{"signedPayload":"a.b.c","extra":{"k":1,"k":2}}`),
+		[]byte(`{"signedPayload":"\uD800"}`),
+		[]byte("{\"signedPayload\":\"a\xffb\"}"),
+	} {
+		if _, err := appstore.ParseNotificationEnvelope(badEnv); !errors.Is(err, appstore.ErrInvalidEnvelope) {
+			t.Fatalf("envelope %q: got %v, want ErrInvalidEnvelope", string(badEnv), err)
+		}
+	}
+
+	// 2. Authenticated payload & header strict Unicode + recursive duplicate-key checks.
+	chain := newSyntheticChain(t, defaultChainConfig())
+	v := chain.verifier(t)
+	hdrBytes, err := json.Marshal(chain.header())
+	if err != nil {
+		t.Fatalf("marshal header: %v", err)
+	}
+	for name, badPayload := range map[string][]byte{
+		"invalid-utf8":       []byte("{\"transactionId\":\"tx-\xff\",\"originalTransactionId\":\"1\",\"productId\":\"p\",\"bundleId\":\"com.example.app\",\"environment\":\"Production\"}"),
+		"unpaired-surrogate": []byte(`{"transactionId":"\uD800","originalTransactionId":"1","productId":"p","bundleId":"com.example.app","environment":"Production"}`),
+		"nested-dup-key":     []byte(`{"transactionId":"1","originalTransactionId":"1","productId":"p","bundleId":"com.example.app","environment":"Production","ignored":{"a":1,"a":2}}`),
+	} {
+		jws := chain.signBytes(t, hdrBytes, badPayload)
+		if _, err := v.VerifyTransactionAt(jws, testNow); !errors.Is(err, appstore.ErrInvalidPayload) {
+			t.Fatalf("%s: got %v, want ErrInvalidPayload", name, err)
+		}
+	}
+
+	badHeader := []byte(`{"alg":"ES256","x5c":["` + base64.StdEncoding.EncodeToString(chain.leaf) + `","` + base64.StdEncoding.EncodeToString(chain.inter) + `","` + base64.StdEncoding.EncodeToString(chain.root) + `"],"extra":{"k":1,"k":2}}`)
+	badHdrJWS := chain.signBytes(t, badHeader, []byte(`{"transactionId":"1","originalTransactionId":"1","productId":"p","bundleId":"com.example.app","environment":"Production"}`))
+	if _, err := v.VerifyTransactionAt(badHdrJWS, testNow); !errors.Is(err, appstore.ErrInvalidHeader) {
+		t.Fatalf("nested duplicate key in header: got %v, want ErrInvalidHeader", err)
+	}
+
+	// 3. Superseded (isUpgraded == true) transactions never resolve to the old paid tier.
+	tiers := appstore.NewProductTierMap()
+	tiers.Insert(testProduct, "pro")
+	withFallback := tiers.WithDefaultTier("free")
+	futureExp := testNowMs + 60_000
+	upgraded := true
+	notUpgraded := false
+
+	txUpgraded := appstore.StoreKitTransaction{
+		ProductID:   testProduct,
+		ExpiresDate: &futureExp,
+		IsUpgraded:  &upgraded,
+	}
+	if got := txUpgraded.EntitlementStatus(testNowMs); got != appstore.EntitlementSuperseded || got.String() != "superseded" {
+		t.Fatalf("upgraded status = %v (%q), want EntitlementSuperseded", got, got.String())
+	}
+	if _, ok := tiers.ResolveTransaction(txUpgraded, testNowMs); ok {
+		t.Fatal("upgraded tx without fallback must not resolve to old paid tier")
+	}
+	if tier, ok := withFallback.ResolveTransaction(txUpgraded, testNowMs); !ok || tier != "free" {
+		t.Fatalf("upgraded tx with fallback = (%q, %v), want (free, true)", tier, ok)
+	}
+	// Revocation still takes precedence over isUpgraded.
+	rev := testNowMs + 1
+	txUpgraded.RevocationDate = &rev
+	if got := txUpgraded.EntitlementStatus(testNowMs); got != appstore.EntitlementRevoked {
+		t.Fatalf("revoked+upgraded status = %v, want EntitlementRevoked", got)
+	}
+	// isUpgraded == false stays Active.
+	txActive := appstore.StoreKitTransaction{
+		ProductID:   testProduct,
+		ExpiresDate: &futureExp,
+		IsUpgraded:  &notUpgraded,
+	}
+	if got := txActive.EntitlementStatus(testNowMs); got != appstore.EntitlementActive {
+		t.Fatalf("isUpgraded=false status = %v, want EntitlementActive", got)
+	}
+	if tier, ok := tiers.ResolveTransaction(txActive, testNowMs); !ok || tier != "pro" {
+		t.Fatalf("isUpgraded=false tier = (%q, %v), want (pro, true)", tier, ok)
+	}
+
+	// 4. Custom root carrying a narrower non-CodeSigning EKU (EmailProtection) is rejected.
+	rootKey, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		t.Fatalf("gen root key: %v", err)
+	}
+	interKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("gen inter key: %v", err)
+	}
+	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("gen leaf key: %v", err)
+	}
+	nb := time.Unix(int64(testNotBefore), 0).UTC()
+	na := time.Unix(int64(testNotAfter), 0).UTC()
+	rootTpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(10),
+		Subject:               pkix.Name{CommonName: "Test Email-Only Root"},
+		NotBefore:             nb,
+		NotAfter:              na,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageEmailProtection},
+	}
+	rootDER, err := x509.CreateCertificate(rand.Reader, rootTpl, rootTpl, &rootKey.PublicKey, rootKey)
+	if err != nil {
+		t.Fatalf("create email root: %v", err)
+	}
+	rootCert, _ := x509.ParseCertificate(rootDER)
+	interTpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(11),
+		Subject:               pkix.Name{CommonName: "Test Inter"},
+		NotBefore:             nb,
+		NotAfter:              na,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		ExtraExtensions:       []pkix.Extension{{Id: oidIntermediateMarker, Value: []byte{0x05, 0x00}}},
+	}
+	interDER, err := x509.CreateCertificate(rand.Reader, interTpl, rootCert, &interKey.PublicKey, rootKey)
+	if err != nil {
+		t.Fatalf("create inter: %v", err)
+	}
+	interCert, _ := x509.ParseCertificate(interDER)
+	leafTpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(12),
+		Subject:               pkix.Name{CommonName: "Test Leaf"},
+		NotBefore:             nb,
+		NotAfter:              na,
+		BasicConstraintsValid: true,
+		IsCA:                  false,
+		KeyUsage:              x509.KeyUsageDigitalSignature,
+		ExtraExtensions:       []pkix.Extension{{Id: oidLeafMarker, Value: []byte{0x05, 0x00}}},
+	}
+	leafDER, err := x509.CreateCertificate(rand.Reader, leafTpl, interCert, &leafKey.PublicKey, interKey)
+	if err != nil {
+		t.Fatalf("create leaf: %v", err)
+	}
+	emailChain := syntheticChain{root: rootDER, inter: interDER, leaf: leafDER, leafKey: leafKey}
+	emailVerifier, err := appstore.NewVerifier(
+		appstore.EnvironmentProduction,
+		testBundle,
+		appstore.WithAppAppleID(testAppleID),
+		appstore.WithRootCertificatesDER([][]byte{rootDER}),
+	)
+	if err != nil {
+		t.Fatalf("NewVerifier email root: %v", err)
+	}
+	jwsEmailRoot := emailChain.signJSON(t, sampleTransaction())
+	if _, err := emailVerifier.VerifyTransactionAt(jwsEmailRoot, testNow); !errors.Is(err, appstore.ErrInvalidCertificateChain) {
+		t.Fatalf("custom root with EmailProtection EKU: got %v, want ErrInvalidCertificateChain", err)
+	}
+}

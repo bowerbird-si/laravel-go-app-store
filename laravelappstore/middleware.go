@@ -49,12 +49,17 @@ func VerifiedNotificationFrom(ctx context.Context) (*appstore.VerifiedNotificati
 // Server Notifications V2 JSON envelope up to an inclusive byte cap, verifies
 // the outer JWS and all nested signed payloads against an [*appstore.Verifier],
 // attaches the resulting [*appstore.VerifiedNotification] to the request
-// context (accessible via [VerifiedNotificationFrom]), and restores the raw
-// request body for downstream handlers.
+// context (accessible via [VerifiedNotificationFrom]), and restores the
+// original transport body bytes on r.Body for archiving or inspection.
+// Downstream business logic should always read the authenticated payload from
+// [VerifiedNotificationFrom] rather than re-decoding r.Body.
 //
 // Construct it with [NewVerifyNotification] for an explicit [*appstore.Verifier],
 // or [VerifyFromApp] (or `&laravelappstore.VerifyNotification{}`) to resolve the
 // [*Service] registered by [Package] on the request's Laravel application.
+//
+// Pair this middleware with an HTTP server or reverse-proxy body-read deadline
+// (such as `http.Server.ReadTimeout`) to bound slow or stalled clients.
 //
 // Rejected requests receive plain-text generic responses without internal
 // diagnostic details:
