@@ -15,7 +15,7 @@ tx, err := verifier.VerifyTransaction(signedTransactionJWS)
 if err != nil {
 	return "", err
 }
-if tx.AppAccountToken == nil || subtle.ConstantTimeCompare([]byte(*tx.AppAccountToken), []byte(authenticatedCustomerToken)) != 1 {
+if authenticatedCustomerToken == "" || tx.AppAccountToken == nil || subtle.ConstantTimeCompare([]byte(*tx.AppAccountToken), []byte(authenticatedCustomerToken)) != 1 {
 	return "", ErrAccountMismatch
 }
 

@@ -1138,6 +1138,13 @@ func TestNilZeroVerifierFormattingAndStrictArrays(t *testing.T) {
 	if jsonBytes, err := json.Marshal(*v); err != nil || !strings.Contains(string(jsonBytes), "PinnedRoots:1") {
 		t.Fatalf("MarshalJSON: got (%q, %v)", string(jsonBytes), err)
 	}
+	vSandbox, err := appstore.NewVerifier(appstore.EnvironmentSandbox, testBundle, appstore.WithRootCertificatesDER([][]byte{chain.root}))
+	if err != nil {
+		t.Fatalf("NewVerifier sandbox: %v", err)
+	}
+	if jsonBytes, err := vSandbox.MarshalJSON(); err != nil || !strings.Contains(string(jsonBytes), `\u003cnone\u003e`) {
+		t.Fatalf("MarshalJSON HTML escaping: got (%q, %v)", string(jsonBytes), err)
+	}
 
 	// Reject null inside x5c array.
 	badX5C := chain.signBytes(t,
@@ -1196,6 +1203,11 @@ func TestStrictJSONUnicodeDuplicatesAliasesSupersededAndCustomRootEKU(t *testing
 		[]byte(`{"signedPayload":"a.b.c","extra":{"k":1,"k":2}}`),
 		[]byte(`{"signedPayload":"\uD800"}`),
 		[]byte("{\"signedPayload\":\"a\xffb\"}"),
+		[]byte(`{"signedPayload":"a.b.c","extra":"\uFDD0"}`),
+		[]byte(`{"signedPayload":"a.b.c","extra":"\uFFFF"}`),
+		[]byte(`{"signedPayload":"a.b.c","extra":{"\uFDD0":"v"}}`),
+		[]byte("{\"signedPayload\":\"a.b.c\",\"extra\":\"\xef\xb7\x90\"}"),
+		[]byte(`{"signedPayload":"a.b.c","extra":"\uD83F\uDFFE"}`),
 	} {
 		if _, err := appstore.ParseNotificationEnvelope(badEnv); !errors.Is(err, appstore.ErrInvalidEnvelope) {
 			t.Fatalf("envelope %q: got %v, want ErrInvalidEnvelope", string(badEnv), err)
@@ -1210,9 +1222,13 @@ func TestStrictJSONUnicodeDuplicatesAliasesSupersededAndCustomRootEKU(t *testing
 		t.Fatalf("marshal header: %v", err)
 	}
 	for name, badPayload := range map[string][]byte{
-		"invalid-utf8":       []byte("{\"transactionId\":\"tx-\xff\",\"originalTransactionId\":\"1\",\"productId\":\"p\",\"bundleId\":\"com.example.app\",\"environment\":\"Production\"}"),
-		"unpaired-surrogate": []byte(`{"transactionId":"\uD800","originalTransactionId":"1","productId":"p","bundleId":"com.example.app","environment":"Production"}`),
-		"nested-dup-key":     []byte(`{"transactionId":"1","originalTransactionId":"1","productId":"p","bundleId":"com.example.app","environment":"Production","ignored":{"a":1,"a":2}}`),
+		"invalid-utf8":          []byte("{\"transactionId\":\"tx-\xff\",\"originalTransactionId\":\"1\",\"productId\":\"p\",\"bundleId\":\"com.example.app\",\"environment\":\"Production\"}"),
+		"unpaired-surrogate":    []byte(`{"transactionId":"\uD800","originalTransactionId":"1","productId":"p","bundleId":"com.example.app","environment":"Production"}`),
+		"nested-dup-key":        []byte(`{"transactionId":"1","originalTransactionId":"1","productId":"p","bundleId":"com.example.app","environment":"Production","ignored":{"a":1,"a":2}}`),
+		"escaped-nonchar-value": []byte(`{"transactionId":"1","originalTransactionId":"1","productId":"p","bundleId":"com.example.app","environment":"Production","ignored":"\uFDD0"}`),
+		"escaped-nonchar-key":   []byte(`{"transactionId":"1","originalTransactionId":"1","productId":"p","bundleId":"com.example.app","environment":"Production","ignored":{"\uFFFF":1}}`),
+		"literal-nonchar-value": []byte("{\"transactionId\":\"1\",\"originalTransactionId\":\"1\",\"productId\":\"p\",\"bundleId\":\"com.example.app\",\"environment\":\"Production\",\"ignored\":\"\xef\xbf\xbf\"}"),
+		"supplementary-nonchar": []byte(`{"transactionId":"1","originalTransactionId":"1","productId":"p","bundleId":"com.example.app","environment":"Production","ignored":"\uD83F\uDFFE"}`),
 	} {
 		jws := chain.signBytes(t, hdrBytes, badPayload)
 		if _, err := v.VerifyTransactionAt(jws, testNow); !errors.Is(err, appstore.ErrInvalidPayload) {

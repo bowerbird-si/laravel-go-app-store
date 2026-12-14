@@ -5,6 +5,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/json"
 	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
 	"errors"
@@ -172,7 +173,7 @@ func (v Verifier) MarshalText() ([]byte, error) {
 
 // MarshalJSON implements [json.Marshaler].
 func (v Verifier) MarshalJSON() ([]byte, error) {
-	return jsonv2.Marshal(v.String())
+	return json.Marshal(v.String())
 }
 
 // VerifyTransaction verifies and decodes a StoreKit 2 transaction JWS at the
@@ -180,11 +181,11 @@ func (v Verifier) MarshalJSON() ([]byte, error) {
 //
 // It verifies the ES256 signature, x5c chain, `bundleId`, and `environment`.
 // Because Apple may omit `appAppleId` from StoreKit 2 transaction JWS payloads
-// even in Production, `appAppleId` is checked when present and not required to
-// appear on transactions. Callers granting customer entitlements from a
-// client-submitted transaction should also bind the transaction to the
-// authenticated account (for example via `AppAccountToken`) and check
-// [StoreKitTransaction.EntitlementStatus].
+// even in Production, `appAppleId` is checked only when configured on the
+// verifier and present in the transaction payload. Callers granting customer
+// entitlements from a client-submitted transaction should also bind the
+// transaction to the authenticated account (for example via `AppAccountToken`)
+// and check [StoreKitTransaction.EntitlementStatus].
 func (v *Verifier) VerifyTransaction(jws string) (StoreKitTransaction, error) {
 	now, err := currentUnixSecs()
 	if err != nil {
@@ -321,11 +322,13 @@ func (v *Verifier) VerifyAppTransactionAt(jws string, unixSecs uint64) (AppTrans
 // nested signed payloads at the current host UTC time.
 //
 // It verifies the outer ES256 signature and x5c chain, enforces mutual
-// exclusivity across all five V2 notification containers, requires `bundleId`,
-// `environment`, and (when configured, mandatory for [EnvironmentProduction])
-// `appAppleId` on the container, and verifies any nested
-// `signedTransactionInfo`, `signedRenewalInfo`, and `signedAppTransactionInfo`
-// JWS payloads at the same timestamp.
+// exclusivity across all five V2 notification containers, checks `bundleId`,
+// `appAppleId` (required when configured, mandatory for [EnvironmentProduction]),
+// and environment (`environment` on `data`, `summary`, `appData`, and
+// `unclaimInfo`, or derived from the `externalPurchaseId` prefix on
+// `externalPurchaseToken`), and verifies any nested `signedTransactionInfo`,
+// `signedRenewalInfo`, and `signedAppTransactionInfo` JWS payloads at the same
+// timestamp.
 func (v *Verifier) VerifyNotification(jws string) (VerifiedNotification, error) {
 	now, err := currentUnixSecs()
 	if err != nil {
@@ -604,8 +607,9 @@ func currentUnixSecs() (uint64, error) {
 
 // parseStrictJSONObject decodes a JSON object according to RFC 7493 with exact
 // case-sensitive keys, rejecting non-objects, invalid UTF-8, unpaired UTF-16
-// surrogates, duplicate keys anywhere in the document (including ignored nested
-// objects), and trailing tokens.
+// surrogates, Unicode noncharacters (RFC 7493 §2.1) in any member name or
+// string value (including ignored nested objects), duplicate keys anywhere in
+// the document, and trailing tokens.
 func parseStrictJSONObject(data []byte) (map[string]jsontext.Value, error) {
 	dec := jsontext.NewDecoder(bytes.NewReader(data))
 	tok, err := dec.ReadToken()
@@ -619,8 +623,14 @@ func parseStrictJSONObject(data []byte) (map[string]jsontext.Value, error) {
 			return nil, ErrInvalidPayload
 		}
 		key := keyTok.String()
+		if containsUnicodeNoncharacter(key) {
+			return nil, ErrInvalidPayload
+		}
 		val, err := dec.ReadValue()
 		if err != nil {
+			return nil, ErrInvalidPayload
+		}
+		if err := checkRFC7493Value(val); err != nil {
 			return nil, ErrInvalidPayload
 		}
 		fields[key] = val.Clone()
@@ -633,6 +643,35 @@ func parseStrictJSONObject(data []byte) (map[string]jsontext.Value, error) {
 		return nil, ErrInvalidPayload
 	}
 	return fields, nil
+}
+
+// containsUnicodeNoncharacter reports whether s contains any Unicode
+// noncharacter excluded by RFC 7493 §2.1 (U+FDD0..U+FDEF or U+xxFFFE/U+xxFFFF).
+func containsUnicodeNoncharacter(s string) bool {
+	for _, r := range s {
+		if (r >= 0xFDD0 && r <= 0xFDEF) || (r&0xFFFE == 0xFFFE) {
+			return true
+		}
+	}
+	return false
+}
+
+// checkRFC7493Value walks every JSON token inside raw and rejects any member
+// name or string value containing a Unicode noncharacter (literal or escaped).
+func checkRFC7493Value(raw jsontext.Value) error {
+	dec := jsontext.NewDecoder(bytes.NewReader(raw))
+	for {
+		tok, err := dec.ReadToken()
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if tok.Kind() == '"' && containsUnicodeNoncharacter(tok.String()) {
+			return ErrInvalidPayload
+		}
+	}
 }
 
 func nonNullField(fields map[string]jsontext.Value, key string) (jsontext.Value, bool) {

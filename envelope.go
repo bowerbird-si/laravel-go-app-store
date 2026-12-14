@@ -39,8 +39,14 @@ func ParseNotificationEnvelope(body []byte) (string, error) {
 			return "", ErrInvalidEnvelope
 		}
 		key := keyTok.String()
+		if containsUnicodeNoncharacter(key) {
+			return "", ErrInvalidEnvelope
+		}
 		rawVal, err := dec.ReadValue()
 		if err != nil {
+			return "", ErrInvalidEnvelope
+		}
+		if err := checkRFC7493Value(rawVal); err != nil {
 			return "", ErrInvalidEnvelope
 		}
 		if key == "signedPayload" {
